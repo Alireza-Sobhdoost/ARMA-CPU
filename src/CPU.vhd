@@ -15,7 +15,7 @@ end CPU;
 architecture Behavioral of CPU is
     constant RegBits     : integer := 16;    -- data / register width
     constant Regs_in_bit : integer := 4;     -- 16 registers -> 4-bit register fields
-    constant MemAddrWidth: integer := 4;     -- data memory address width
+    constant MemAddrWidth: integer := 16;    -- data memory address width (the full 16-bit address)
     constant PC_range    : integer := 2**9;  -- instruction memory size in bytes
 
     signal PC     				  : integer range 0 to PC_range - 1 := 0;
@@ -61,7 +61,8 @@ begin
 	-- to Mem[ADDR] at the clock edge
 	AddSt       <= MemRead and MemWrite;
 	ALU_A       <= MemDataOut when AddSt = '1' else RD1;
-	Mem_Address <= xyz(MemAddrWidth - 1 downto 0) when AddSt = '1' else ALUResult(MemAddrWidth - 1 downto 0);
+	Mem_Address <= std_logic_vector(resize(unsigned(xyz), MemAddrWidth)) when AddSt = '1'
+	               else ALUResult(MemAddrWidth - 1 downto 0);
 	Mem_DataIn  <= ALUResult when AddSt = '1' else R1_Mem;
 	process (R1,R3,Reg2Loc)
     begin

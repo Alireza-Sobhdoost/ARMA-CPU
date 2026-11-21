@@ -8,7 +8,8 @@ python3 assembler.py || exit 1
 # Analyze with Synopsys option (all files in src/)
 ghdl -a -fsynopsys src/ALU.vhd
 ghdl -a -fsynopsys src/Instruction_Memory_Unit.vhd
-ghdl -a -fsynopsys src/Memory_Unit.vhd
+ghdl -a -fsynopsys src/Slow_Memory.vhd
+ghdl -a -fsynopsys src/Direct_Cache.vhd
 ghdl -a -fsynopsys src/Register_Bank.vhd
 ghdl -a -fsynopsys src/Control_Unit.vhd
 ghdl -a -fsynopsys src/CPU_Pipeline.vhd
@@ -16,9 +17,9 @@ ghdl -a -fsynopsys src/TestBench/cpu_pipeline_TB.vhd
 
 # Elaborate and simulate
 ghdl -e -fsynopsys cpu_pipeline_tb
-# 256 instructions x 8 ns clock period = one pass through instruction memory
-# (plus a few cycles for the pipeline to fill)
-ghdl -r -fsynopsys cpu_pipeline_tb --wave=cpu_pipeline.ghw --stop-time=2200ns --ieee-asserts=disable-at-0
+# 1000 cycles x 8 ns: one pass through instruction memory (256 instructions)
+# plus time for cache misses and stores, which wait for the slow main memory
+ghdl -r -fsynopsys cpu_pipeline_tb --wave=cpu_pipeline.ghw --stop-time=8000ns --ieee-asserts=disable-at-0
 
 # View waveform (GHW format, unlike VCD, includes arrays such as the register file)
 gtkwave cpu_pipeline.ghw

@@ -9,7 +9,7 @@ This project implements a simple **ARM-like 16-bit processor** in **VHDL** with 
 * **16 general-purpose registers**: `R0`–`R15` (each 16-bit wide).
 * All **arithmetic and logical operations** are performed in 16-bit.
 * **Instruction width**: 16 bits (fixed).
-* **Two implementations** of the same instruction set: a **single-cycle** CPU and a **5-stage pipelined** CPU with forwarding, stalls and branch flushing.
+* **Two implementations** of the same instruction set: a **single-cycle** CPU and a **5-stage pipelined** CPU with forwarding, stalls, branch flushing and a **direct-mapped data cache** in front of a slow main memory.
 * **Flag outputs**: `Zero (Z)`, `Sign (S)`, `Carry (C)` from the ALU.
 * **Assembler included**: Write human-readable instructions and assemble to binary machine code.
 * Fully **simulatable with GHDL** and viewable in **GTKWave**.
@@ -75,7 +75,9 @@ All instructions are encoded into **16 bits**: a 4-bit opcode followed by three 
 * The offset is written in **hexadecimal** (`ST [R2, 10]` means offset 16).
 * `ADD-ST` uses ADDR directly as the address (no base register), also in hexadecimal: `ADD-ST [A], R2` adds R2 to Mem[10]. No register changes.
 * `ADD-ST` took the opcode of `CMP`, which was removed: `CMP` only set flags, and no instruction reads them.
-* Data memory has **16 words of 16 bits** (`MemAddrWidth = 4` in `src/CPU.vhd` and `src/CPU_Pipeline.vhd`). Only the low 4 bits of `Rb + off` are used, so addresses wrap around after 15.
+* The memory address `Rb + off` is 16 bits, so programs can use **65536 words of 16 bits**. The 8-bit offset is sign-extended: `80`–`FF` are negative (`LD [R0, 80]` reads address 65408).
+* The `ADD-ST` address is unsigned: `ADD-ST [90], R1` uses address 144.
+* The single-cycle CPU uses an instant data memory; the pipelined CPU uses a slow main memory behind a cache (see [Data cache](#data-cache)). Both give the same results.
 
 ### 🟣 Branching
 
@@ -122,7 +124,7 @@ MEM → data memory
 WB  → write the register
 ```
 
-It reuses the same ALU, Control Unit, Register Bank and memories. Programs give the same results on both CPUs, only the timing differs.
+It reuses the same ALU, Control Unit, Register Bank and instruction memory; its data memory is a cache in front of a slow main memory. Programs give the same results on both CPUs, only the timing differs.
 
 ### Hazard handling
 
@@ -149,6 +151,29 @@ It reuses the same ALU, Control Unit, Register Bank and memories. Programs give 
 
   The micro-ops are normal pipeline instructions, so the existing forwarding, stall and flush logic handles them.
 
+### Data cache
+
+The pipeline's MEM stage reads and writes data through a **direct-mapped cache** (`src/Direct_Cache.vhd`) in front of a **slow main memory** (`src/Slow_Memory.vhd`, 2²⁰ words, 10 cycles per access).
+
+```
+20-bit address:  [ tag : 9 bits ][ line : 6 bits ][ word : 5 bits ]
+                                   64 lines         32 words per line
+
+each line:  valid (1 bit) | tag (9 bits) | 32 words
+```
+
+The CPU's 16-bit address is padded with zeros to 20 bits.
+
+| Access | What happens | Pipeline waits |
+|---|---|---|
+| Read hit (line valid and tag matches) | Word comes from the cache | 0 cycles |
+| Read miss | The whole 32-word line is fetched from main memory, then it is a hit | 11 cycles |
+| Write | **Write-through**: main memory is always written; on a hit the cached word is updated too. **No write-allocate**: a write miss does not load the line | 10 cycles |
+
+While the cache is busy, `Freeze = '1'` and **every pipeline register keeps its value**, MEM/WB included: the instruction waiting in EX may still need a value forwarded from WB. The latency is the `MemLatency` generic of `src/CPU_Pipeline.vhd` (default 10).
+
+**Hit / miss counters.** The cache counts every CPU access (reads and writes, including ADD-ST's micro-ops) as a hit or a miss: `Hits` and `Misses`, wired to `DCache_Hits` and `DCache_Misses` in the pipeline. Each access is counted **once, in its first cycle**: a read miss is one miss, even though the cycle after the refill finds the line. Reset clears the counters. `tests/run_tests.sh` prints them for every program, e.g. `cache: 13 hits, 7 misses, hit rate 65%`.
+
 ### Performance
 
 | Case | Cost |
@@ -156,7 +181,8 @@ It reuses the same ALU, Control Unit, Register Bank and memories. Programs give 
 | Normal instruction | 1 cycle (after 4 cycles to fill the pipeline) |
 | `LD` followed by an instruction using R1 | +1 cycle |
 | Taken branch (`BR`, or `BZ`/`BNZ` when they jump) | +2 cycles |
-| `ADD-ST` | 4 cycles (3 micro-ops + 1 stall) |
+| `ADD-ST` | 4 cycles (3 micro-ops + 1 stall), plus the cache time of its load and store |
+| `LD` / `ST` | +0 for a read hit, +11 for a read miss, +10 for every store (write-through) |
 
 The single-cycle CPU takes 1 cycle for every instruction, but in real hardware that cycle must be long enough for the whole instruction. A pipeline cycle only has to fit one stage, so the clock can be faster. In this simulation both CPUs use the same 8 ns clock, so the pipeline looks slower here.
 
@@ -174,7 +200,7 @@ Same assembler prompt as `run.sh`; the waveform is saved as `cpu_pipeline.ghw`.
 tests/run_tests.sh
 ```
 
-Runs every `tests/*.asm` program (and the current `src/program.data`) on **both** CPUs side by side and checks that they make exactly the same register writes and memory writes in the same order (`src/TestBench/cpu_compare_TB.vhd`). The test programs target each hazard: `forwarding.asm`, `load_use.asm`, `branches.asm`, `add_st.asm`, plus `all_instructions.asm`. Add your own `.asm` file (comments start with `;`) or test one file with `tests/run_tests.sh tests/myprog.asm` (paths are relative to the repository root).
+Runs every `tests/*.asm` program (and the current `src/program.data`) on **both** CPUs side by side and checks that they make exactly the same register writes and memory writes in the same order (`src/TestBench/cpu_compare_TB.vhd`). The test programs target each hazard: `forwarding.asm`, `load_use.asm`, `branches.asm`, `add_st.asm`, `cache.asm` (conflict misses, store hits, line edges, forwarding while frozen), `hit_miss.asm` (every access marked hit or miss; the counters must end at 13 hits and 7 misses), plus `all_instructions.asm`. It also runs `src/TestBench/direct_cache_TB.vhd`, which tests the cache alone and checks how many cycles each hit, miss and store takes. Everything runs twice, with main memory latency 10 and 3, because some freeze bugs only show up with certain latencies. Add your own `.asm` file (comments start with `;`; a line `; expect: hits=N misses=M` also checks the cache counters, which works for programs that end in `BR 0`) or test one file with `tests/run_tests.sh tests/myprog.asm` (paths are relative to the repository root).
 
 ---
 
@@ -215,7 +241,9 @@ Runs every `tests/*.asm` program (and the current `src/program.data`) on **both*
 A **custom Python assembler (`assembler.py`)** is included.
 
 * Enter assembly instructions interactively, one per line. Commas are optional.
+* Text after `;` is a comment.
 * Type `EXIT` to stop.
+* Or read a whole program from a file (the end of the file counts as `EXIT`): `./run_pipeline.sh < tests/hit_miss.asm` (same for `./run.sh` and `python3 assembler.py`).
 * A line with a mistake (unknown instruction, bad register, missing operand, immediate out of range) is rejected with an error and can be typed again.
 * The **16-bit machine code** is written to `src/program.data`.
 
@@ -254,7 +282,7 @@ ADDI R3, 7
 
 Other useful signals: `uut` → `pc` and `ir` (the current instruction), and `register_bank_unit` → `writereg` / `writedata` (every register write).
 
-For the pipeline (`cpu_pipeline.ghw`) the registers are under `top` → `cpu_pipeline_tb` → `uut` → `register_bank_unit`. To follow instructions through the stages, add the PC of each stage: `pc` (IF), `if_id_pc` (ID), `id_ex_pc` (EX), `ex_mem_pc` (MEM), `mem_wb_pc` (WB), plus `stall`, `flush` and `uopstep` (which ADD-ST micro-op is being issued).
+For the pipeline (`cpu_pipeline.ghw`) the registers are under `top` → `cpu_pipeline_tb` → `uut` → `register_bank_unit`. To follow instructions through the stages, add the PC of each stage: `pc` (IF), `if_id_pc` (ID), `id_ex_pc` (EX), `ex_mem_pc` (MEM), `mem_wb_pc` (WB), plus `stall`, `flush`, `freeze` (waiting for the cache) and `uopstep` (which ADD-ST micro-op is being issued). The cache counters are `dcache_hits` and `dcache_misses` in `uut`; the cache itself is under `uut` → `dcache_unit`: `hit`, `newaccess` (first cycle of an access, when it is counted), `busy`, `valid`, `tags` and `data`.
 
 Pipeline signal names tell you where they belong:
 
@@ -278,14 +306,17 @@ src/CPU_Pipeline.vhd                 5-stage pipelined CPU top level
 src/Control_Unit.vhd                 Opcode → control signals
 src/ALU.vhd                          Arithmetic, logic, shifts, branch tests
 src/Register_Bank.vhd                16 × 16-bit registers
-src/Memory_Unit.vhd                  Data memory
+src/Memory_Unit.vhd                  Data memory (single-cycle CPU)
+src/Direct_Cache.vhd                 Direct-mapped data cache (pipelined CPU)
+src/Slow_Memory.vhd                  Slow main memory behind the cache
 src/Instruction_Memory_Unit.vhd      Instruction memory (loads program.data)
 src/PC_Unit.vhd                      Program counter (single-cycle CPU)
 src/TestBench/cpu_TB.vhd             Testbench used by run.sh
 src/TestBench/cpu_pipeline_TB.vhd    Testbench used by run_pipeline.sh
 src/TestBench/cpu_compare_TB.vhd     Runs both CPUs and compares them (tests/run_tests.sh)
+src/TestBench/direct_cache_TB.vhd    Cache + slow memory on their own (tests/run_tests.sh)
 src/TestBench/                       Unit testbenches (ALU, memory, PC, ...)
-tests/*.asm                          Test programs for the pipeline hazards
+tests/*.asm                          Test programs for the pipeline hazards and the cache
 tests/run_tests.sh                   Pipeline vs single-cycle comparison
 ```
 

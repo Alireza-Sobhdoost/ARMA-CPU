@@ -15,7 +15,11 @@ use IEEE.numeric_std.all;
 -- ADD-ST [ADDR], RX (Mem[ADDR] <- Mem[ADDR] + RX) is split in ID into 3
 -- micro-ops that use a hidden register T:
 --   LD T <- Mem[ADDR] ;  ADD T <- T + RX ;  ST Mem[ADDR] <- T
+-- Data memory is a slow main memory (Slow_Memory, 2**20 words) behind a
+-- direct-mapped cache (Direct_Cache). While the cache is busy, the whole
+-- pipeline freezes (Freeze = '1').
 entity CPU_Pipeline is
+    generic(MemLatency : integer := 10);   -- main memory cycles per access
     Port (
         clk   : in  STD_LOGIC;
         reset : in  STD_LOGIC;
@@ -29,7 +33,9 @@ architecture Behavioral of CPU_Pipeline is
     constant RegBits      : integer := 16;    -- data / register width
     constant Regs_in_bit  : integer := 4;     -- 16 registers -> 4-bit register fields
     constant Reg_Addr_Bits: integer := Regs_in_bit + 1;  -- +1 bit for the hidden register T
-    constant MemAddrWidth : integer := 4;     -- data memory address width
+    constant MainAddrWidth: integer := 20;    -- main memory address: 9 tag + 6 line + 5 word
+    constant CacheLineBits: integer := 6;     -- 64 cache lines
+    constant CacheWordBits: integer := 5;     -- 32 words per line
     constant PC_range     : integer := 2**9;  -- instruction memory size in bytes
 
     subtype word     is STD_LOGIC_VECTOR(RegBits - 1 downto 0);
@@ -104,7 +110,16 @@ architecture Behavioral of CPU_Pipeline is
     signal EX_MEM_PC           : integer range 0 to PC_range - 1 := 0;
 
     ---------------------------------------------------------------- MEM
+    signal MEM_Address         : STD_LOGIC_VECTOR(MainAddrWidth - 1 downto 0);
     signal MEM_DataOut         : word;
+    signal DCache_Busy         : STD_LOGIC;
+    signal DCache_Hits, DCache_Misses : natural;  -- data cache hit / miss counters
+    signal Freeze              : STD_LOGIC;  -- '1' = every pipeline register keeps its value
+    -- between the cache and main memory
+    signal Main_Req, Main_WE, Main_Ready : STD_LOGIC;
+    signal Main_Address        : STD_LOGIC_VECTOR(MainAddrWidth - 1 downto 0);
+    signal Main_DataIn         : word;
+    signal Main_Line           : STD_LOGIC_VECTOR(2**CacheWordBits * RegBits - 1 downto 0);
 
     ---------------------------------------------------------------- MEM/WB
     signal MEM_WB_RegWrite, MEM_WB_MemToReg : STD_LOGIC := '0';
@@ -138,7 +153,7 @@ begin
             IF_ID_Valid <= '0';
             IF_ID_Instr <= (others => '0');
             IF_ID_PC <= 0;
-        elsif clk'event and clk = '1' then
+        elsif clk'event and clk = '1' and Freeze = '0' then
             if Flush = '1' then
                 -- taken branch: jump, and drop the instruction fetched after it
                 PC <= EX_Target;
@@ -254,7 +269,7 @@ begin
     begin
         if reset = '1' then
             UopStep <= 0;
-        elsif clk'event and clk = '1' then
+        elsif clk'event and clk = '1' and Freeze = '0' then
             if Flush = '1' then
                 UopStep <= 0;                   -- ADD-ST was on the wrong path
             elsif Stall = '0' and ID_IsAddSt = '1' then
@@ -313,7 +328,7 @@ begin
             ID_EX_MemToReg <= '0';
             ID_EX_AbsAddr <= '0';
             ID_EX_ALUOp <= "0000";
-        elsif clk'event and clk = '1' then
+        elsif clk'event and clk = '1' and Freeze = '0' then
             if Flush = '1' or Stall = '1' or IF_ID_Valid = '0' then
                 -- insert a bubble: an instruction that changes nothing
                 ID_EX_RegWrite <= '0';
@@ -381,8 +396,9 @@ begin
 			UnB => EX_UnB
         );
 
-    -- ADD-ST's memory micro-ops use ADDR itself as the address
-    EX_Result <= ID_EX_Imm when ID_EX_AbsAddr = '1' else EX_ALUResult;
+    -- ADD-ST's memory micro-ops use ADDR itself (0..FF, unsigned) as the address
+    EX_Result <= std_logic_vector(resize(unsigned(ID_EX_Imm(7 downto 0)), RegBits)) when ID_EX_AbsAddr = '1'
+                 else EX_ALUResult;
 
     -- BR always jumps, BZ/BNZ jump when the ALU says so (UnB).
     -- Target is relative to the branch itself, like PC_Unit.
@@ -397,7 +413,7 @@ begin
             EX_MEM_MemRead <= '0';
             EX_MEM_MemWrite <= '0';
             EX_MEM_MemToReg <= '0';
-        elsif clk'event and clk = '1' then
+        elsif clk'event and clk = '1' and Freeze = '0' then
             EX_MEM_RegWrite <= ID_EX_RegWrite;
             EX_MEM_MemRead <= ID_EX_MemRead;
             EX_MEM_MemWrite <= ID_EX_MemWrite;
@@ -410,21 +426,59 @@ begin
     end process;
 
     ------------------------------------------------------------------
-    -- MEM : data memory access
+    -- MEM : data memory access through the cache
     ------------------------------------------------------------------
-    Memory_Unit_Unit: entity work.Memory_Unit
+    -- 16-bit CPU address, zero-extended to the 20-bit main memory address
+    MEM_Address <= std_logic_vector(resize(unsigned(EX_MEM_ALUResult), MainAddrWidth));
+
+    DCache_Unit: entity work.Direct_Cache
         Generic map (
-            AddrWidth => MemAddrWidth,
+            AddrWidth => MainAddrWidth,
+            IndexBits => CacheLineBits,
+            WordBits => CacheWordBits,
             DataWidth => RegBits
         )
         Port map (
             clk => clk,
+            reset => reset,
             MemRead => EX_MEM_MemRead,
             MemWrite => EX_MEM_MemWrite,
-            Address => EX_MEM_ALUResult(MemAddrWidth - 1 downto 0),
+            Address => MEM_Address,
             DataIn => EX_MEM_StoreData,
-            DataOut => MEM_DataOut
+            DataOut => MEM_DataOut,
+            Busy => DCache_Busy,
+            Hits => DCache_Hits,
+            Misses => DCache_Misses,
+            Mem_Req => Main_Req,
+            Mem_WE => Main_WE,
+            Mem_Address => Main_Address,
+            Mem_DataIn => Main_DataIn,
+            Mem_Line => Main_Line,
+            Mem_Ready => Main_Ready
         );
+
+    Main_Memory_Unit: entity work.Slow_Memory
+        Generic map (
+            AddrWidth => MainAddrWidth,
+            WordBits => CacheWordBits,
+            DataWidth => RegBits,
+            Latency => MemLatency
+        )
+        Port map (
+            clk => clk,
+            reset => reset,
+            Req => Main_Req,
+            WE => Main_WE,
+            Address => Main_Address,
+            DataIn => Main_DataIn,
+            LineOut => Main_Line,
+            Ready => Main_Ready
+        );
+
+    -- While the cache waits for main memory, nothing in the pipeline moves.
+    -- MEM/WB freezes too: the instruction in EX may still need its value
+    -- through forwarding (rewriting the same register each cycle is harmless)
+    Freeze <= DCache_Busy;
 
     -- MEM/WB register
     process (clk, reset)
@@ -432,7 +486,7 @@ begin
         if reset = '1' then
             MEM_WB_RegWrite <= '0';
             MEM_WB_MemToReg <= '0';
-        elsif clk'event and clk = '1' then
+        elsif clk'event and clk = '1' and Freeze = '0' then
             MEM_WB_RegWrite <= EX_MEM_RegWrite;
             MEM_WB_MemToReg <= EX_MEM_MemToReg;
             MEM_WB_WriteReg <= EX_MEM_WriteReg;

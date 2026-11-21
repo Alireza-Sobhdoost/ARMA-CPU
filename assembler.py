@@ -100,6 +100,7 @@ def expand_pseudo(line: str) -> list:
     MOV Rd, imm  ->  XOR Rd, Rd, Rd ; ADDI Rd, imm   (load immediate)
     Note: a pseudo-instruction takes 2 slots, so count both in branch offsets.
     """
+    line = line.split(";")[0].strip()   # text after ';' is a comment
     parts = line.replace(",", " ").split()
     if len(parts) == 3 and parts[0].upper() == "MOV" and parts[2][:1].upper() != "R":
         rd, imm = parts[1], parts[2]
@@ -132,10 +133,15 @@ if __name__ == "__main__":
     print("==Arma CLI==")
     program = []
     while True :
-        cmd = input()
+        try:
+            cmd = input()
+        except EOFError:
+            # end of a file piped in (python3 assembler.py < prog.asm): same as EXIT
+            break
+        cmd = cmd.split(";")[0].strip()   # text after ';' is a comment
         if cmd == "EXIT" :
             break
-        if not cmd.strip():
+        if not cmd:
             continue
         # Check each line as it is typed so a mistake can be re-entered
         try:
