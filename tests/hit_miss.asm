@@ -4,6 +4,9 @@
 ; Line 0 holds words 0..31 of whichever block was loaded last
 ; (tag 0 = addresses 0..31, tag 1 = addresses 2048..2079).
 ; expect: hits=13 misses=7
+; The 2-way cache keeps tag 0 and tag 1 of set 0 at the same time, so the
+; three conflict misses and the ADD-ST load miss (marked C) become hits.
+; expect-2way: hits=16 misses=4
 MOV R1, 1
 ST [R0, 0]         ; M  write miss: nothing cached yet (write-through, no allocate)
 LD [R0, 0]         ; M  read miss: line 0 <- tag 0
@@ -24,10 +27,10 @@ SHL R2, R2
 SHL R2, R2
 SHL R2, R2
 SHL R2, R2         ; R2 = 2048: also line 0, but tag 1
-LD [R2, 0]         ; M  conflict: line 0 <- tag 1
-LD [R0, 0]         ; M  conflict: line 0 <- tag 0
-LD [R2, 0]         ; M  conflict: line 0 <- tag 1
-ADD-ST [3], R1     ; M + H  its LD micro-op misses (line 0 <- tag 0), its ST hits
+LD [R2, 0]         ; M  conflict: line 0 <- tag 1 (2-way: M, set 0 way 1)
+LD [R0, 0]         ; M  conflict: line 0 <- tag 0 (2-way: C)
+LD [R2, 0]         ; M  conflict: line 0 <- tag 1 (2-way: C)
+ADD-ST [3], R1     ; M + H  its LD micro-op misses (line 0 <- tag 0), its ST hits (2-way: C + H)
 MOV R3, 8          ; loop: read words 0..7, all in line 0
 MOV R4, 0
 LD [R4, 0]         ; H x 8

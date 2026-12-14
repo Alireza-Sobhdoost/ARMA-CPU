@@ -9,7 +9,7 @@ This project implements a simple **ARM-like 16-bit processor** in **VHDL** with 
 * **16 general-purpose registers**: `R0`–`R15` (each 16-bit wide).
 * All **arithmetic and logical operations** are performed in 16-bit.
 * **Instruction width**: 16 bits (fixed).
-* **Two implementations** of the same instruction set: a **single-cycle** CPU and a **5-stage pipelined** CPU with forwarding, stalls, branch flushing and a **direct-mapped data cache** in front of a slow main memory.
+* **Two implementations** of the same instruction set: a **single-cycle** CPU and a **5-stage pipelined** CPU with forwarding, stalls, branch flushing and a **2-way set-associative data cache** (or a direct-mapped one) in front of a slow main memory.
 * **Flag outputs**: `Zero (Z)`, `Sign (S)`, `Carry (C)` from the ALU.
 * **Assembler included**: Write human-readable instructions and assemble to binary machine code.
 * Fully **simulatable with GHDL** and viewable in **GTKWave**.
@@ -153,26 +153,35 @@ It reuses the same ALU, Control Unit, Register Bank and instruction memory; its 
 
 ### Data cache
 
-The pipeline's MEM stage reads and writes data through a **direct-mapped cache** (`src/Direct_Cache.vhd`) in front of a **slow main memory** (`src/Slow_Memory.vhd`, 2²⁰ words, 10 cycles per access).
+The pipeline's MEM stage reads and writes data through a cache of 64 lines × 32 words in front of a **slow main memory** (`src/Slow_Memory.vhd`, 2²⁰ words, 10 cycles per access). The `CacheWays` generic of `src/CPU_Pipeline.vhd` chooses the cache:
+
+* `CacheWays = 2` (default): **2-way set-associative** (`src/TwoWay_Cache.vhd`)
+* `CacheWays = 1`: **direct-mapped** (`src/Direct_Cache.vhd`)
 
 ```
-20-bit address:  [ tag : 9 bits ][ line : 6 bits ][ word : 5 bits ]
-                                   64 lines         32 words per line
+Direct-mapped     [ tag : 9 bits ][ line : 6 bits ][ word : 5 bits ]
+                                    64 lines         32 words per line
+  each line:  valid (1 bit) | tag (9 bits) | 32 words
 
-each line:  valid (1 bit) | tag (9 bits) | 32 words
+2-way             [ tag : 10 bits ][ set : 5 bits ][ word : 5 bits ]
+                                     32 sets x 2 ways, 32 words per line
+  each line:  valid (1 bit) | tag (10 bits) | 32 words
+  each set:   LRU (1 bit) = the way to replace next
 ```
+
+In the 2-way cache both ways of the set are compared with the tag at the same time. A read miss fills an empty way first, otherwise the **least recently used** one; every hit and every refill makes its way the most recently used. So two blocks that map to the same set (e.g. addresses 0 and 2048 in `tests/hit_miss.asm`) can stay cached together, where the direct-mapped cache would keep replacing one with the other.
 
 The CPU's 16-bit address is padded with zeros to 20 bits.
 
 | Access | What happens | Pipeline waits |
 |---|---|---|
-| Read hit (line valid and tag matches) | Word comes from the cache | 0 cycles |
-| Read miss | The whole 32-word line is fetched from main memory, then it is a hit | 11 cycles |
+| Read hit (a valid line of the set has the tag) | Word comes from the cache | 0 cycles |
+| Read miss | The whole 32-word line is fetched from main memory (into the empty or LRU way), then it is a hit | 11 cycles |
 | Write | **Write-through**: main memory is always written; on a hit the cached word is updated too. **No write-allocate**: a write miss does not load the line | 10 cycles |
 
 While the cache is busy, `Freeze = '1'` and **every pipeline register keeps its value**, MEM/WB included: the instruction waiting in EX may still need a value forwarded from WB. The latency is the `MemLatency` generic of `src/CPU_Pipeline.vhd` (default 10).
 
-**Hit / miss counters.** The cache counts every CPU access (reads and writes, including ADD-ST's micro-ops) as a hit or a miss: `Hits` and `Misses`, wired to `DCache_Hits` and `DCache_Misses` in the pipeline. Each access is counted **once, in its first cycle**: a read miss is one miss, even though the cycle after the refill finds the line. Reset clears the counters. `tests/run_tests.sh` prints them for every program, e.g. `cache: 13 hits, 7 misses, hit rate 65%`.
+**Hit / miss counters.** The cache counts every CPU access (reads and writes, including ADD-ST's micro-ops) as a hit or a miss: `Hits` and `Misses`, wired to `DCache_Hits` and `DCache_Misses` in the pipeline. Each access is counted **once, in its first cycle**: a read miss is one miss, even though the cycle after the refill finds the line. Reset clears the counters. `tests/run_tests.sh` prints them for every program, e.g. `cache: 13 hits, 7 misses, hit rate 65%` (direct-mapped) and `cache: 16 hits, 4 misses, hit rate 80%` (2-way) for `tests/hit_miss.asm`.
 
 ### Performance
 
@@ -200,7 +209,7 @@ Same assembler prompt as `run.sh`; the waveform is saved as `cpu_pipeline.ghw`.
 tests/run_tests.sh
 ```
 
-Runs every `tests/*.asm` program (and the current `src/program.data`) on **both** CPUs side by side and checks that they make exactly the same register writes and memory writes in the same order (`src/TestBench/cpu_compare_TB.vhd`). The test programs target each hazard: `forwarding.asm`, `load_use.asm`, `branches.asm`, `add_st.asm`, `cache.asm` (conflict misses, store hits, line edges, forwarding while frozen), `hit_miss.asm` (every access marked hit or miss; the counters must end at 13 hits and 7 misses), plus `all_instructions.asm`. It also runs `src/TestBench/direct_cache_TB.vhd`, which tests the cache alone and checks how many cycles each hit, miss and store takes. Everything runs twice, with main memory latency 10 and 3, because some freeze bugs only show up with certain latencies. Add your own `.asm` file (comments start with `;`; a line `; expect: hits=N misses=M` also checks the cache counters, which works for programs that end in `BR 0`) or test one file with `tests/run_tests.sh tests/myprog.asm` (paths are relative to the repository root).
+Runs every `tests/*.asm` program (and the current `src/program.data`) on **both** CPUs side by side and checks that they make exactly the same register writes and memory writes in the same order (`src/TestBench/cpu_compare_TB.vhd`). The test programs target each hazard: `forwarding.asm`, `load_use.asm`, `branches.asm`, `add_st.asm`, `cache.asm` (conflict misses, store hits, line edges, forwarding while frozen), `hit_miss.asm` (every access marked hit or miss; the counters must end at 13 hits and 7 misses, 16 and 4 with the 2-way cache), plus `all_instructions.asm`. It also runs `src/TestBench/direct_cache_TB.vhd` and `src/TestBench/twoway_cache_TB.vhd`, which test each cache alone and check how many cycles each hit, miss and store takes. Every program runs with both caches (direct-mapped and 2-way) and with main memory latency 10 and 3, because some freeze bugs only show up with certain latencies. Add your own `.asm` file (comments start with `;`; a line `; expect: hits=N misses=M` also checks the direct-mapped cache counters and `; expect-2way: hits=N misses=M` the 2-way ones, which works for programs that end in `BR 0`) or test one file with `tests/run_tests.sh tests/myprog.asm` (paths are relative to the repository root).
 
 ---
 
@@ -282,7 +291,7 @@ ADDI R3, 7
 
 Other useful signals: `uut` → `pc` and `ir` (the current instruction), and `register_bank_unit` → `writereg` / `writedata` (every register write).
 
-For the pipeline (`cpu_pipeline.ghw`) the registers are under `top` → `cpu_pipeline_tb` → `uut` → `register_bank_unit`. To follow instructions through the stages, add the PC of each stage: `pc` (IF), `if_id_pc` (ID), `id_ex_pc` (EX), `ex_mem_pc` (MEM), `mem_wb_pc` (WB), plus `stall`, `flush`, `freeze` (waiting for the cache) and `uopstep` (which ADD-ST micro-op is being issued). The cache counters are `dcache_hits` and `dcache_misses` in `uut`; the cache itself is under `uut` → `dcache_unit`: `hit`, `newaccess` (first cycle of an access, when it is counted), `busy`, `valid`, `tags` and `data`.
+For the pipeline (`cpu_pipeline.ghw`) the registers are under `top` → `cpu_pipeline_tb` → `uut` → `register_bank_unit`. To follow instructions through the stages, add the PC of each stage: `pc` (IF), `if_id_pc` (ID), `id_ex_pc` (EX), `ex_mem_pc` (MEM), `mem_wb_pc` (WB), plus `stall`, `flush`, `freeze` (waiting for the cache) and `uopstep` (which ADD-ST micro-op is being issued). The cache counters are `dcache_hits` and `dcache_misses` in `uut`; the cache itself is under `uut` → `dcache_2way` → `dcache_unit` (`dcache_direct` with `CacheWays = 1`): `hit` (2-way: `hit0`, `hit1`, `hitway`, `victim`, `lru`), `newaccess` (first cycle of an access, when it is counted), `busy`, `valid`, `tags` and `data`.
 
 Pipeline signal names tell you where they belong:
 
@@ -307,14 +316,16 @@ src/Control_Unit.vhd                 Opcode → control signals
 src/ALU.vhd                          Arithmetic, logic, shifts, branch tests
 src/Register_Bank.vhd                16 × 16-bit registers
 src/Memory_Unit.vhd                  Data memory (single-cycle CPU)
-src/Direct_Cache.vhd                 Direct-mapped data cache (pipelined CPU)
+src/TwoWay_Cache.vhd                 2-way set-associative data cache (pipelined CPU, default)
+src/Direct_Cache.vhd                 Direct-mapped data cache (pipelined CPU, CacheWays = 1)
 src/Slow_Memory.vhd                  Slow main memory behind the cache
 src/Instruction_Memory_Unit.vhd      Instruction memory (loads program.data)
 src/PC_Unit.vhd                      Program counter (single-cycle CPU)
 src/TestBench/cpu_TB.vhd             Testbench used by run.sh
 src/TestBench/cpu_pipeline_TB.vhd    Testbench used by run_pipeline.sh
 src/TestBench/cpu_compare_TB.vhd     Runs both CPUs and compares them (tests/run_tests.sh)
-src/TestBench/direct_cache_TB.vhd    Cache + slow memory on their own (tests/run_tests.sh)
+src/TestBench/direct_cache_TB.vhd    Direct-mapped cache + slow memory on their own (tests/run_tests.sh)
+src/TestBench/twoway_cache_TB.vhd    2-way cache + slow memory on their own: no conflict miss, LRU replacement
 src/TestBench/                       Unit testbenches (ALU, memory, PC, ...)
 tests/*.asm                          Test programs for the pipeline hazards and the cache
 tests/run_tests.sh                   Pipeline vs single-cycle comparison

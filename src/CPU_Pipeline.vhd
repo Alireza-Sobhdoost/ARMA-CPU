@@ -16,10 +16,12 @@ use IEEE.numeric_std.all;
 -- micro-ops that use a hidden register T:
 --   LD T <- Mem[ADDR] ;  ADD T <- T + RX ;  ST Mem[ADDR] <- T
 -- Data memory is a slow main memory (Slow_Memory, 2**20 words) behind a
--- direct-mapped cache (Direct_Cache). While the cache is busy, the whole
--- pipeline freezes (Freeze = '1').
+-- data cache of 64 lines x 32 words: 2-way set-associative (TwoWay_Cache,
+-- CacheWays = 2) or direct-mapped (Direct_Cache, CacheWays = 1). While the
+-- cache is busy, the whole pipeline freezes (Freeze = '1').
 entity CPU_Pipeline is
-    generic(MemLatency : integer := 10);   -- main memory cycles per access
+    generic(MemLatency : integer := 10;    -- main memory cycles per access
+            CacheWays  : integer := 2);    -- 2 = 2-way set-associative, 1 = direct-mapped
     Port (
         clk   : in  STD_LOGIC;
         reset : in  STD_LOGIC;
@@ -33,8 +35,9 @@ architecture Behavioral of CPU_Pipeline is
     constant RegBits      : integer := 16;    -- data / register width
     constant Regs_in_bit  : integer := 4;     -- 16 registers -> 4-bit register fields
     constant Reg_Addr_Bits: integer := Regs_in_bit + 1;  -- +1 bit for the hidden register T
-    constant MainAddrWidth: integer := 20;    -- main memory address: 9 tag + 6 line + 5 word
-    constant CacheLineBits: integer := 6;     -- 64 cache lines
+    constant MainAddrWidth: integer := 20;    -- main memory address: tag + line/set + 5 word
+    constant CacheLineBits: integer := 6;     -- 64 cache lines (direct-mapped: 9-bit tag)
+    constant CacheSetBits : integer := 5;     -- 2-way: 32 sets x 2 lines (10-bit tag)
     constant CacheWordBits: integer := 5;     -- 32 words per line
     constant PC_range     : integer := 2**9;  -- instruction memory size in bytes
 
@@ -431,31 +434,61 @@ begin
     -- 16-bit CPU address, zero-extended to the 20-bit main memory address
     MEM_Address <= std_logic_vector(resize(unsigned(EX_MEM_ALUResult), MainAddrWidth));
 
-    DCache_Unit: entity work.Direct_Cache
-        Generic map (
-            AddrWidth => MainAddrWidth,
-            IndexBits => CacheLineBits,
-            WordBits => CacheWordBits,
-            DataWidth => RegBits
-        )
-        Port map (
-            clk => clk,
-            reset => reset,
-            MemRead => EX_MEM_MemRead,
-            MemWrite => EX_MEM_MemWrite,
-            Address => MEM_Address,
-            DataIn => EX_MEM_StoreData,
-            DataOut => MEM_DataOut,
-            Busy => DCache_Busy,
-            Hits => DCache_Hits,
-            Misses => DCache_Misses,
-            Mem_Req => Main_Req,
-            Mem_WE => Main_WE,
-            Mem_Address => Main_Address,
-            Mem_DataIn => Main_DataIn,
-            Mem_Line => Main_Line,
-            Mem_Ready => Main_Ready
-        );
+    DCache_2Way: if CacheWays = 2 generate
+        DCache_Unit: entity work.TwoWay_Cache
+            Generic map (
+                AddrWidth => MainAddrWidth,
+                SetBits => CacheSetBits,
+                WordBits => CacheWordBits,
+                DataWidth => RegBits
+            )
+            Port map (
+                clk => clk,
+                reset => reset,
+                MemRead => EX_MEM_MemRead,
+                MemWrite => EX_MEM_MemWrite,
+                Address => MEM_Address,
+                DataIn => EX_MEM_StoreData,
+                DataOut => MEM_DataOut,
+                Busy => DCache_Busy,
+                Hits => DCache_Hits,
+                Misses => DCache_Misses,
+                Mem_Req => Main_Req,
+                Mem_WE => Main_WE,
+                Mem_Address => Main_Address,
+                Mem_DataIn => Main_DataIn,
+                Mem_Line => Main_Line,
+                Mem_Ready => Main_Ready
+            );
+    end generate;
+
+    DCache_Direct: if CacheWays /= 2 generate
+        DCache_Unit: entity work.Direct_Cache
+            Generic map (
+                AddrWidth => MainAddrWidth,
+                IndexBits => CacheLineBits,
+                WordBits => CacheWordBits,
+                DataWidth => RegBits
+            )
+            Port map (
+                clk => clk,
+                reset => reset,
+                MemRead => EX_MEM_MemRead,
+                MemWrite => EX_MEM_MemWrite,
+                Address => MEM_Address,
+                DataIn => EX_MEM_StoreData,
+                DataOut => MEM_DataOut,
+                Busy => DCache_Busy,
+                Hits => DCache_Hits,
+                Misses => DCache_Misses,
+                Mem_Req => Main_Req,
+                Mem_WE => Main_WE,
+                Mem_Address => Main_Address,
+                Mem_DataIn => Main_DataIn,
+                Mem_Line => Main_Line,
+                Mem_Ready => Main_Ready
+            );
+    end generate;
 
     Main_Memory_Unit: entity work.Slow_Memory
         Generic map (

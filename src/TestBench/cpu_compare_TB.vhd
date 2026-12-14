@@ -9,6 +9,7 @@ use ieee.std_logic_1164.all;
 entity cpu_compare_tb is
 	generic(Cycles       : integer := 4000;  -- long enough for several passes even with cache misses
 	        Latency      : integer := 10;    -- main memory latency of the pipeline
+	        Ways         : integer := 2;     -- data cache of the pipeline: 2-way or 1 (direct-mapped)
 	        -- expected data cache hits / misses at the end (-1 = do not check)
 	        ExpectHits   : integer := -1;
 	        ExpectMisses : integer := -1);
@@ -33,7 +34,7 @@ begin
 	SC : entity work.CPU
 		port map (clk => clk, reset => reset, IMR => IMR, IMW => IMW, INST => INST);
 	PL : entity work.CPU_Pipeline
-		generic map (MemLatency => Latency)
+		generic map (MemLatency => Latency, CacheWays => Ways)
 		port map (clk => clk, reset => reset, IMR => IMR, IMW => IMW, INST => INST);
 
 	clk <= not clk after 4 ns when not done;
