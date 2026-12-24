@@ -19,9 +19,12 @@ use IEEE.numeric_std.all;
 -- data cache of 64 lines x 32 words: 2-way set-associative (TwoWay_Cache,
 -- CacheWays = 2) or direct-mapped (Direct_Cache, CacheWays = 1). While the
 -- cache is busy, the whole pipeline freezes (Freeze = '1').
+-- ErrorCheck = 1 uses Enhanced_Cache + Main_Memory instead: a smaller 2-way
+-- cache (8 blocks x 8 words) that detects and repairs corrupt data.
 entity CPU_Pipeline is
     generic(MemLatency : integer := 10;    -- main memory cycles per access
-            CacheWays  : integer := 2);    -- 2 = 2-way set-associative, 1 = direct-mapped
+            CacheWays  : integer := 2;     -- 2 = 2-way set-associative, 1 = direct-mapped
+            ErrorCheck : integer := 0);    -- 1 = Enhanced_Cache with parity and checksum
     Port (
         clk   : in  STD_LOGIC;
         reset : in  STD_LOGIC;
@@ -434,7 +437,7 @@ begin
     -- 16-bit CPU address, zero-extended to the 20-bit main memory address
     MEM_Address <= std_logic_vector(resize(unsigned(EX_MEM_ALUResult), MainAddrWidth));
 
-    DCache_2Way: if CacheWays = 2 generate
+    DCache_2Way: if ErrorCheck = 0 and CacheWays = 2 generate
         DCache_Unit: entity work.TwoWay_Cache
             Generic map (
                 AddrWidth => MainAddrWidth,
@@ -462,7 +465,7 @@ begin
             );
     end generate;
 
-    DCache_Direct: if CacheWays /= 2 generate
+    DCache_Direct: if ErrorCheck = 0 and CacheWays /= 2 generate
         DCache_Unit: entity work.Direct_Cache
             Generic map (
                 AddrWidth => MainAddrWidth,
@@ -490,23 +493,77 @@ begin
             );
     end generate;
 
-    Main_Memory_Unit: entity work.Slow_Memory
-        Generic map (
-            AddrWidth => MainAddrWidth,
-            WordBits => CacheWordBits,
-            DataWidth => RegBits,
-            Latency => MemLatency
-        )
-        Port map (
-            clk => clk,
-            reset => reset,
-            Req => Main_Req,
-            WE => Main_WE,
-            Address => Main_Address,
-            DataIn => Main_DataIn,
-            LineOut => Main_Line,
-            Ready => Main_Ready
-        );
+    Main_Slow: if ErrorCheck = 0 generate
+        Main_Memory_Unit: entity work.Slow_Memory
+            Generic map (
+                AddrWidth => MainAddrWidth,
+                WordBits => CacheWordBits,
+                DataWidth => RegBits,
+                Latency => MemLatency
+            )
+            Port map (
+                clk => clk,
+                reset => reset,
+                Req => Main_Req,
+                WE => Main_WE,
+                Address => Main_Address,
+                DataIn => Main_DataIn,
+                LineOut => Main_Line,
+                Ready => Main_Ready
+            );
+    end generate;
+
+    DCache_Enhanced: if ErrorCheck /= 0 generate
+        signal Block_Data   : STD_LOGIC_VECTOR(127 downto 0);
+        signal Block_Parity : STD_LOGIC_VECTOR(7 downto 0);
+    begin
+        DCache_Unit: entity work.Enhanced_Cache
+            Generic map (
+                AddrWidth => MainAddrWidth
+            )
+            Port map (
+                clk => clk,
+                reset => reset,
+                MemRead => EX_MEM_MemRead,
+                MemWrite => EX_MEM_MemWrite,
+                Address => MEM_Address,
+                DataIn => EX_MEM_StoreData,
+                DataOut => MEM_DataOut,
+                Busy => DCache_Busy,
+                Error => open,
+                Parity_Error => open,
+                Checksum_Error => open,
+                Fail => open,
+                Hits => DCache_Hits,
+                Misses => DCache_Misses,
+                Replacements => open,
+                Errors => open,
+                Mem_Req => Main_Req,
+                Mem_WE => Main_WE,
+                Mem_Address => Main_Address,
+                Mem_DataIn => Main_DataIn,
+                Mem_Block => Block_Data,
+                Mem_Parity => Block_Parity,
+                Mem_Ready => Main_Ready
+            );
+
+        Main_Memory_Unit: entity work.Main_Memory
+            Generic map (
+                AddrWidth => MainAddrWidth,
+                Latency => MemLatency
+            )
+            Port map (
+                clk => clk,
+                reset => reset,
+                Req => Main_Req,
+                WE => Main_WE,
+                Address => Main_Address,
+                DataIn => Main_DataIn,
+                BlockOut => Block_Data,
+                ParityOut => Block_Parity,
+                Ready => Main_Ready
+            );
+    end generate;
 
     -- While the cache waits for main memory, nothing in the pipeline moves.
     -- MEM/WB freezes too: the instruction in EX may still need its value

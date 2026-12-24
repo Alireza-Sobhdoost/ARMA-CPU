@@ -7,6 +7,9 @@
 ; The 2-way cache keeps tag 0 and tag 1 of set 0 at the same time, so the
 ; three conflict misses and the ADD-ST load miss (marked C) become hits.
 ; expect-2way: hits=16 misses=4
+; Enhanced_Cache has only 8-word blocks: address 1F is a miss too, but the
+; second LD [R2, 0] and the ADD-ST load are hits.
+; expect-enhanced: hits=14 misses=6
 MOV R1, 1
 ST [R0, 0]         ; M  write miss: nothing cached yet (write-through, no allocate)
 LD [R0, 0]         ; M  read miss: line 0 <- tag 0

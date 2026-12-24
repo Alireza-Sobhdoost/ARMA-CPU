@@ -183,6 +183,21 @@ While the cache is busy, `Freeze = '1'` and **every pipeline register keeps its 
 
 **Hit / miss counters.** The cache counts every CPU access (reads and writes, including ADD-ST's micro-ops) as a hit or a miss: `Hits` and `Misses`, wired to `DCache_Hits` and `DCache_Misses` in the pipeline. Each access is counted **once, in its first cycle**: a read miss is one miss, even though the cycle after the refill finds the line. Reset clears the counters. `tests/run_tests.sh` prints them for every program, e.g. `cache: 13 hits, 7 misses, hit rate 65%` (direct-mapped) and `cache: 16 hits, 4 misses, hit rate 80%` (2-way) for `tests/hit_miss.asm`.
 
+### Enhanced cache (error detection)
+
+`ErrorCheck = 1` in `src/CPU_Pipeline.vhd` (default 0) replaces the cache and its memory by `src/Enhanced_Cache.vhd` and `src/Main_Memory.vhd`: a 2-way LRU cache of 8 blocks × 8 words in front of a 2 MB main memory, which detects corrupt data and fetches it again.
+
+```
+[ tag : 15 bits ][ set : 2 bits ][ word : 3 bits ]
+  each block: valid (1 bit) | tag (15 bits) | 8 x [ checksum : 8 bits ][ data : 16 bits ]
+```
+
+* **Even parity** (1 bit per word in main memory) is checked when a block arrives from memory.
+* **Checksum** (8 bits per cached word: high byte + low byte, with the overflow added back) is checked on every read.
+* On an error, `Error = '1'` for one cycle, the CPU keeps waiting, and the block is fetched again. After 3 failed retries the cache responds with `Fail = '1'` and data 0.
+* Counters: `Hits`, `Misses`, `Replacements`, `Errors`.
+* It is a state machine, so a read hit takes 3 wait cycles, a read miss latency + 4, a write latency + 3.
+
 ### Performance
 
 | Case | Cost |
@@ -209,7 +224,7 @@ Same assembler prompt as `run.sh`; the waveform is saved as `cpu_pipeline.ghw`.
 tests/run_tests.sh
 ```
 
-Runs every `tests/*.asm` program (and the current `src/program.data`) on **both** CPUs side by side and checks that they make exactly the same register writes and memory writes in the same order (`src/TestBench/cpu_compare_TB.vhd`). The test programs target each hazard: `forwarding.asm`, `load_use.asm`, `branches.asm`, `add_st.asm`, `cache.asm` (conflict misses, store hits, line edges, forwarding while frozen), `hit_miss.asm` (every access marked hit or miss; the counters must end at 13 hits and 7 misses, 16 and 4 with the 2-way cache), plus `all_instructions.asm`. It also runs `src/TestBench/direct_cache_TB.vhd` and `src/TestBench/twoway_cache_TB.vhd`, which test each cache alone and check how many cycles each hit, miss and store takes. Every program runs with both caches (direct-mapped and 2-way) and with main memory latency 10 and 3, because some freeze bugs only show up with certain latencies. Add your own `.asm` file (comments start with `;`; a line `; expect: hits=N misses=M` also checks the direct-mapped cache counters and `; expect-2way: hits=N misses=M` the 2-way ones, which works for programs that end in `BR 0`) or test one file with `tests/run_tests.sh tests/myprog.asm` (paths are relative to the repository root).
+Runs every `tests/*.asm` program (and the current `src/program.data`) on **both** CPUs side by side and checks that they make exactly the same register writes and memory writes in the same order (`src/TestBench/cpu_compare_TB.vhd`). The test programs target each hazard: `forwarding.asm`, `load_use.asm`, `branches.asm`, `add_st.asm`, `cache.asm` (conflict misses, store hits, line edges, forwarding while frozen), `hit_miss.asm` (every access marked hit or miss; the counters must end at 13 hits and 7 misses, 16 and 4 with the 2-way cache), plus `all_instructions.asm`. It also runs `src/TestBench/direct_cache_TB.vhd` and `src/TestBench/twoway_cache_TB.vhd`, which test each cache alone and check how many cycles each hit, miss and store takes, and `src/TestBench/enhanced_cache_TB.vhd`, which also injects errors and compares 3000 random accesses with a model. Every program runs with all three caches (direct-mapped, 2-way, enhanced) and with main memory latency 10 and 3, because some freeze bugs only show up with certain latencies. Add your own `.asm` file (comments start with `;`; a line `; expect: hits=N misses=M` also checks the direct-mapped cache counters `; expect-2way: hits=N misses=M` the 2-way ones and `; expect-enhanced: hits=N misses=M` those of the enhanced cache, which works for programs that end in `BR 0`) or test one file with `tests/run_tests.sh tests/myprog.asm` (paths are relative to the repository root).
 
 ---
 
@@ -319,6 +334,9 @@ src/Memory_Unit.vhd                  Data memory (single-cycle CPU)
 src/TwoWay_Cache.vhd                 2-way set-associative data cache (pipelined CPU, default)
 src/Direct_Cache.vhd                 Direct-mapped data cache (pipelined CPU, CacheWays = 1)
 src/Slow_Memory.vhd                  Slow main memory behind the cache
+src/Enhanced_Cache.vhd               2-way cache with parity / checksum error detection (ErrorCheck = 1)
+src/Main_Memory.vhd                  2 MB main memory with parity, used by Enhanced_Cache
+src/Error_Check.vhd                  Parity and checksum functions
 src/Instruction_Memory_Unit.vhd      Instruction memory (loads program.data)
 src/PC_Unit.vhd                      Program counter (single-cycle CPU)
 src/TestBench/cpu_TB.vhd             Testbench used by run.sh
@@ -326,6 +344,7 @@ src/TestBench/cpu_pipeline_TB.vhd    Testbench used by run_pipeline.sh
 src/TestBench/cpu_compare_TB.vhd     Runs both CPUs and compares them (tests/run_tests.sh)
 src/TestBench/direct_cache_TB.vhd    Direct-mapped cache + slow memory on their own (tests/run_tests.sh)
 src/TestBench/twoway_cache_TB.vhd    2-way cache + slow memory on their own: no conflict miss, LRU replacement
+src/TestBench/enhanced_cache_TB.vhd  Enhanced cache + main memory with injected errors
 src/TestBench/                       Unit testbenches (ALU, memory, PC, ...)
 tests/*.asm                          Test programs for the pipeline hazards and the cache
 tests/run_tests.sh                   Pipeline vs single-cycle comparison

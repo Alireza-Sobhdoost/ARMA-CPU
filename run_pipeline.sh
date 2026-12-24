@@ -11,6 +11,9 @@ ghdl -a -fsynopsys src/Instruction_Memory_Unit.vhd
 ghdl -a -fsynopsys src/Slow_Memory.vhd
 ghdl -a -fsynopsys src/Direct_Cache.vhd
 ghdl -a -fsynopsys src/TwoWay_Cache.vhd
+ghdl -a -fsynopsys src/Error_Check.vhd
+ghdl -a -fsynopsys src/Main_Memory.vhd
+ghdl -a -fsynopsys src/Enhanced_Cache.vhd
 ghdl -a -fsynopsys src/Register_Bank.vhd
 ghdl -a -fsynopsys src/Control_Unit.vhd
 ghdl -a -fsynopsys src/CPU_Pipeline.vhd

@@ -3,8 +3,8 @@
 # Every tests/*.asm program (plus src/program.data) is run on both CPUs, and
 # both must make the same register and memory writes in the same order.
 # Without arguments it first runs the data cache unit tests.
-# Every program runs with both data caches of the pipeline: direct-mapped and
-# 2-way set-associative. A line "; expect: hits=N misses=M" checks the
+# Every program runs with all data caches of the pipeline: direct-mapped,
+# 2-way set-associative, and Enhanced_Cache (2-way with error detection). A line "; expect: hits=N misses=M" checks the
 # direct-mapped cache counters at the end of the run, a line
 # "; expect-2way: hits=N misses=M" the 2-way cache counters.
 # Everything runs with main memory latency 10 and 3.
@@ -17,24 +17,30 @@ trap 'rm -rf "$WORK"' EXIT
 
 # Analyze (VHDL-2008 is needed by the comparison testbench)
 for f in ALU Instruction_Memory_Unit Memory_Unit PC_Unit Register_Bank Control_Unit \
-         Slow_Memory Direct_Cache TwoWay_Cache CPU CPU_Pipeline \
-         TestBench/cpu_compare_TB TestBench/direct_cache_TB TestBench/twoway_cache_TB; do
+         Slow_Memory Direct_Cache TwoWay_Cache \
+         Error_Check Main_Memory Enhanced_Cache CPU CPU_Pipeline \
+         TestBench/cpu_compare_TB TestBench/direct_cache_TB TestBench/twoway_cache_TB \
+         TestBench/enhanced_cache_TB; do
     ghdl -a --std=08 -fsynopsys --workdir="$WORK" "src/$f.vhd" || exit 1
 done
 
 # Main memory latencies to test: some freeze bugs only show up with certain
 # latencies (e.g. depending on the miss time modulo the 3 ADD-ST micro-ops)
 LATENCIES="10 3"
-# Data caches of the pipeline: 1 = direct-mapped, 2 = 2-way set-associative
-WAYS="1 2"
+# Data caches of the pipeline: 1 = direct-mapped, 2 = 2-way set-associative,
+# enhanced = Enhanced_Cache
+WAYS="1 2 enhanced"
+cache_name() {
+    case $1 in 1) echo direct ;; 2) echo 2-way ;; *) echo "$1" ;; esac
+}
 
 # Runs the comparison in directory $1 (which holds the program.data to use)
-# with main memory latency $2 and a cache of $3 ways; more generics (expected
+# with main memory latency $2 and cache $3 (see WAYS); more generics (expected
 # cache counts) may follow
 run_compare() {
-    (dir=$1 lat=$2 ways=$3; shift 3
+    (dir=$1 lat=$2; if [ "$3" = enhanced ]; then cache=-gErrorCheck=1; else cache=-gWays=$3; fi; shift 3
      cd "$dir" && ghdl --elab-run --std=08 -fsynopsys --workdir="$WORK" cpu_compare_tb \
-        -gLatency="$lat" -gWays="$ways" "$@" --ieee-asserts=disable-at-0 2>&1)
+        -gLatency="$lat" "$cache" "$@" --ieee-asserts=disable-at-0 2>&1)
 }
 
 passed=0
@@ -57,7 +63,7 @@ programs=("$@")
 if [ ${#programs[@]} -eq 0 ]; then
     programs=(tests/*.asm)
     # Data caches on their own: data and number of busy cycles for hits and misses
-    for tb in direct_cache twoway_cache; do
+    for tb in direct_cache twoway_cache enhanced_cache; do
         for lat in $LATENCIES; do
             out=$(cd "$WORK" && ghdl --elab-run --std=08 -fsynopsys --workdir="$WORK" ${tb}_tb \
                 -gLatency="$lat" --ieee-asserts=disable-at-0 2>&1)
@@ -78,9 +84,10 @@ lines = [l.split(";")[0].strip() for l in open(sys.argv[1])]
 assembler.assemble([l for l in lines if l], sys.argv[2])
 EOF
     for ways in $WAYS; do
-        # "; expect: hits=N misses=M" (direct-mapped) or "; expect-2way: ..."
-        # asks to check the cache counters
-        if [ "$ways" = 1 ]; then key="expect"; name="direct"; else key="expect-2way"; name="2-way"; fi
+        # "; expect: hits=N misses=M" (direct-mapped), "; expect-2way: ..." or
+        # "; expect-enhanced: ..." asks to check the cache counters
+        name=$(cache_name "$ways")
+        case $ways in 1) key="expect" ;; 2) key="expect-2way" ;; *) key="expect-enhanced" ;; esac
         expect=()
         line=$(grep -o "; *$key: hits=[0-9]* misses=[0-9]*" "$asm" | head -1)
         if [ -n "$line" ]; then
@@ -99,7 +106,7 @@ done
 if [ $# -eq 0 ]; then
     mkdir -p "$WORK/current" && cp src/program.data "$WORK/current/"
     for ways in $WAYS; do
-        if [ "$ways" = 1 ]; then name="direct"; else name="2-way"; fi
+        name=$(cache_name "$ways")
         for lat in $LATENCIES; do
             out=$(run_compare "$WORK/current" "$lat" "$ways")
             report "src/program.data  [$name, latency $lat]" "$out" $?
